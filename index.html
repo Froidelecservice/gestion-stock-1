@@ -338,13 +338,13 @@
     <div class="top-bar">
         <button id="btnAdd" class="btn">➕ Ajouter</button>
         <button id="btnOrder" class="btn">📦 À commander</button>
-        <button id="btnPDF" class="btn">📝 PDF</button>
-        <button id="btnExportCSV" class="btn">📄 Export CSV</button>
-        <button id="btnExportCSVPositif" class="btn">📄 CSV Stock +</button>
+        <button id="btnPDF" class="btn">📝 FEUILLE DE COMMANDE PDF</button>
+        <button style="display: none;" id="btnExportCSV" class="btn">📄 Export CSV</button>
+        <button style="display: none;" id="btnExportCSVPositif" class="btn">📄 CSV Stock +</button>
         <button id="btnExportExcel" class="btn">📊 Export Excel</button>
         <button id="btnExportExcelPositif" class="btn">📊 Excel Stock +</button>
         <button id="btnBackup" class="btn">💾 Sauvegarde</button>
-        <button id="btnRestore" class="btn">♻ Restaurer</button>
+        <button style="display: none;" id="btnRestore" class="btn">♻ Restaurer</button>
         <button id="btnImport" class="btn" disabled style="display:none;">📥 Importer</button>
         <button id="btnDownloadModel" class="btn" disabled style="display:none;">⬇️ Modèle CSV</button>
         <button id="btnInventaire" class="btn" onclick="ouvrirInventaire()" style="background:#007bff;">📋 Faire un inventaire</button>
@@ -426,7 +426,6 @@
                     <th>FOURNISSEUR</th>
                     <th>MACHINE</th>
                     <th>MARQUE</th>
-                    <th>MATÉRIEL</th>
                     <th>RÉFÉRENCE</th>
                     <th>DÉNOMINATION</th>
                     <th>STOCK INITIAL</th>
@@ -592,16 +591,33 @@
             await chargerStockDepuisFirebase(immatActuelle);
         };
         /* ===================================
-           CHARGEMENT DU STOCK DU VÉHICULE (FIREBASE)
+           CHARGEMENT DU STOCK DU VÉHICULE + MISE À JOUR DEPUIS CATALOGUE
         =================================== */
         async function chargerStockDepuisFirebase(immat) {
-            setStatus("⏳ Chargement de votre stock...", "#ff9800");
+            setStatus("⏳ Chargement et vérification catalogue...", "#ff9800");
             try {
-                const q = query(collection(db, "stocks"), where("immat", "==", immat));
-                const snapshot = await getDocs(q);
-                const liste = [];
+                // 1. Chargement simultané du stock du véhicule et du catalogue
+                const qStock = query(collection(db, "stocks"), where("immat", "==", immat));
+                const [snapStock, snapCatalogue] = await Promise.all([
+                    getDocs(qStock),
+                    getDocs(collection(db, "catalogue"))
+                ]);
 
-                snapshot.forEach(docSnap => {
+                // 2. Indexation rapide du catalogue par référence et code Codial
+                const mapCatalogue = new Map();
+                snapCatalogue.forEach(docCat => {
+                    const c = docCat.data();
+                    const ref = (c.reference || "").trim().toUpperCase();
+                    const codial = (c.refCodial || c.codial || "").trim().toUpperCase();
+                    if (ref) mapCatalogue.set("REF_" + ref, c);
+                    if (codial) mapCatalogue.set("COD_" + codial, c);
+                });
+
+                const liste = [];
+                const batchMaj = writeBatch(db);
+                let nbArticlesMisAJour = 0;
+
+                snapStock.forEach(docSnap => {
                     const d = docSnap.data();
                     const qteFirebase = Number(d.quantite ?? 0);
                     const debut = d.debut !== undefined ? Number(d.debut) : qteFirebase;
@@ -613,15 +629,67 @@
                         debutAjuste = qteFirebase - entrees + sorties;
                     }
 
+                    let refCodial = d.refCodial || d.codial || "";
+                    let fournisseur = d.fournisseur || "";
+                    let machine = d.machine || "";
+                    let marque = d.marque || "";
+                    let materiel = d.materiel || "";
+                    let reference = (d.reference || "").trim().toUpperCase();
+                    let denomination = d.denomination || d.intitule || "";
+
+                    // 3. Recherche de l'article dans le catalogue pour synchroniser les libellés
+                    const artCat = mapCatalogue.get("REF_" + reference) || 
+                                   (refCodial ? mapCatalogue.get("COD_" + refCodial.trim().toUpperCase()) : null);
+
+                    if (artCat) {
+                        const catCodial = artCat.refCodial || artCat.codial || refCodial;
+                        const catFournisseur = artCat.fournisseur || fournisseur;
+                        const catMachine = artCat.machine || machine;
+                        const catMarque = artCat.marque || marque;
+                        const catMateriel = artCat.materiel || materiel;
+                        const catDenom = artCat.intitule || artCat.denomination || denomination;
+
+                        // Vérifie si au moins un intitulé a été modifié par le chef de bureau
+                        if (
+                            catCodial !== refCodial ||
+                            catFournisseur !== fournisseur ||
+                            catMachine !== machine ||
+                            catMarque !== marque ||
+                            catMateriel !== materiel ||
+                            catDenom !== denomination
+                        ) {
+                            refCodial = catCodial;
+                            fournisseur = catFournisseur;
+                            machine = catMachine;
+                            marque = catMarque;
+                            materiel = catMateriel;
+                            denomination = catDenom;
+
+                            // Prépare la mise à jour dans Firebase
+                            batchMaj.update(doc(db, "stocks", docSnap.id), {
+                                codial: refCodial,
+                                refCodial: refCodial,
+                                fournisseur: fournisseur,
+                                machine: machine,
+                                marque: marque,
+                                materiel: materiel,
+                                denomination: denomination,
+                                intitule: denomination,
+                                derniereMaj: new Date().toISOString()
+                            });
+                            nbArticlesMisAJour++;
+                        }
+                    }
+
                     liste.push(creerIndexRecherche({
                         firebaseId: docSnap.id,
-                        refCodial: d.refCodial || d.codial || "",
-                        fournisseur: d.fournisseur || "",
-                        machine: d.machine || "",
-                        marque: d.marque || "",
-                        materiel: d.materiel || "",
-                        reference: d.reference || "",
-                        denomination: d.denomination || d.intitule || "",
+                        refCodial: refCodial,
+                        fournisseur: fournisseur,
+                        machine: machine,
+                        marque: marque,
+                        materiel: materiel,
+                        reference: reference,
+                        denomination: denomination,
                         debut: debutAjuste,
                         entrees: entrees,
                         sorties: sorties,
@@ -630,10 +698,20 @@
                     }));
                 });
 
+                // 4. Enregistre les modifications dans Firebase s'il y en a eu
+                if (nbArticlesMisAJour > 0) {
+                    await batchMaj.commit();
+                }
+
                 stock = liste;
                 sauvegarderLocal();
                 afficher();
-                setStatus(`✅ Synchronisé (${stock.length} articles)`, "#28a745");
+
+                if (nbArticlesMisAJour > 0) {
+                    setStatus(`✅ Synchronisé (${nbArticlesMisAJour} fiche(s) mise(s) à jour)`, "#28a745");
+                } else {
+                    setStatus(`✅ Synchronisé (${stock.length} articles)`, "#28a745");
+                }
             } catch (error) {
                 console.error("Erreur chargement stock :", error);
                 setStatus("⚠️ Hors ligne (données locales chargées)", "#d9534f");
@@ -799,7 +877,7 @@
             return stock.filter(item => (item._search || "").includes(texte));
         }
 
-             function afficher() {
+        function afficher() {
             const tbody = document.querySelector("#tableStock tbody");
             const filtre = document.getElementById("search").value;
             const liste = filtrerStock(filtre);
@@ -821,7 +899,6 @@
                     item.fournisseur || "",
                     item.machine || "",
                     item.marque || "",
-                    item.materiel || "",
                     item.reference || "",
                     item.denomination || "",
                     item.debut || 0,
@@ -833,11 +910,11 @@
 
                 valeurs.forEach((val, idx) => {
                     const td = document.createElement("td");
-                    if (idx === 10) {
+                    if (idx === 9) {
                         const strong = document.createElement("strong");
                         strong.textContent = val;
                         td.appendChild(strong);
-                    } else if (idx === 11) {
+                    } else if (idx === 10) {
                         td.style.cursor = "pointer";
                         td.title = "Cliquer pour modifier le stock minimum";
                         td.innerHTML = `<span style="text-decoration:underline; color:#005A9C; font-weight:bold;">${val} ✏️</span>`;
@@ -873,6 +950,7 @@
                 tbody.appendChild(tr);
             });
         }
+
 const formStock = document.getElementById("formStock");
 
 window.resetForm = function() {
@@ -1541,15 +1619,63 @@ document.getElementById("btnExportExcelPositif").onclick = () => {
             ouvrirModalImmat(false);
         }
 /* ===================================
-   INVENTAIRE TECHNICIEN
+   INVENTAIRE TECHNICIEN (AVEC SAUVEGARDE TEMPORAIRE)
 =================================== */
 let articleSelectionneInv = null;
 let lignesInventaireEnCours = [];
 let timerRechercheInv = null;
 let estArticleHorsStock = false;
 
+function getCleSauvegardeInv() {
+    return "inventaireEnCours_" + (immatActuelle || "DEFAUT");
+}
+
+function sauvegarderBrouillonInventaire() {
+    if (lignesInventaireEnCours.length > 0) {
+        localStorage.setItem(getCleSauvegardeInv(), JSON.stringify({
+            date: new Date().toLocaleString('fr-FR'),
+            lignes: lignesInventaireEnCours
+        }));
+    } else {
+        localStorage.removeItem(getCleSauvegardeInv());
+    }
+}
+
+function effacerBrouillonInventaire() {
+    localStorage.removeItem(getCleSauvegardeInv());
+}
+
 function ouvrirInventaire() {
-    lignesInventaireEnCours = [];
+    const sauvegardeRaw = localStorage.getItem(getCleSauvegardeInv());
+    let reprendre = false;
+
+    if (sauvegardeRaw) {
+        try {
+            const sauvegarde = JSON.parse(sauvegardeRaw);
+            if (sauvegarde && Array.isArray(sauvegarde.lignes) && sauvegarde.lignes.length > 0) {
+                const choix = confirm(
+                    `📋 Un inventaire non validé a été trouvé pour ce véhicule :\n\n` +
+                    `• Date : ${sauvegarde.date}\n` +
+                    `• Articles déjà saisis : ${sauvegarde.lignes.length}\n\n` +
+                    `👉 Cliquez sur OK pour REPRENDRE cette saisie.\n` +
+                    `👉 Cliquez sur ANNULER pour effacer et démarrer un NOUVEL inventaire.`
+                );
+                if (choix) {
+                    lignesInventaireEnCours = sauvegarde.lignes;
+                    reprendre = true;
+                } else {
+                    effacerBrouillonInventaire();
+                }
+            }
+        } catch (e) {
+            effacerBrouillonInventaire();
+        }
+    }
+
+    if (!reprendre) {
+        lignesInventaireEnCours = [];
+    }
+
     articleSelectionneInv = null;
     estArticleHorsStock = false;
     document.getElementById("invImmatTitre").textContent = immatActuelle || "";
@@ -1566,6 +1692,7 @@ function ouvrirInventaire() {
 
 function fermerInventaire() {
     clearTimeout(timerRechercheInv);
+    sauvegarderBrouillonInventaire();
     document.getElementById("modalInventaire").style.display = "none";
 }
 
@@ -1635,7 +1762,6 @@ function rechercherArticleInventaire() {
         msgErreur.style.display = "block";
     }
 }
-
 async function chercherDansCatalogueFirebase(refSaisie) {
     try {
         const docId = refSaisie.replace(/\//g, "-");
@@ -1737,6 +1863,8 @@ function ajouterLigneInventaire() {
         lignesInventaireEnCours.push(ligneData);
     }
 
+    sauvegarderBrouillonInventaire();
+
     document.getElementById("inputRechercheInv").value = "";
     document.getElementById("ficheArticleTrouve").style.display = "none";
     articleSelectionneInv = null;
@@ -1744,8 +1872,10 @@ function ajouterLigneInventaire() {
     afficherLignesInventaire();
     document.getElementById("inputRechercheInv").focus();
 }
+
 function supprimerLigneInventaire(index) {
     lignesInventaireEnCours.splice(index, 1);
+    sauvegarderBrouillonInventaire();
     afficherLignesInventaire();
 }
 
@@ -1772,7 +1902,6 @@ function afficherLignesInventaire() {
         tbody.appendChild(tr);
     });
 }
-
 async function validerEtSauvegarderInventaire() {
     if (lignesInventaireEnCours.length === 0) {
         alert("Aucun article n'a été saisi dans cet inventaire.");
@@ -1796,6 +1925,8 @@ async function validerEtSauvegarderInventaire() {
 
     try {
         await addDoc(collection(db, "inventaires"), rapport);
+
+        effacerBrouillonInventaire();
 
         let stockModifie = false;
         for (const ligne of lignesInventaireEnCours) {
@@ -1862,10 +1993,11 @@ async function validerEtSauvegarderInventaire() {
         conteneur.innerHTML = html;
         document.getElementById("etapeSaisieInv").style.display = "none";
         document.getElementById("etapeResultatTechnicien").style.display = "block";
+        lignesInventaireEnCours = [];
 
     } catch (error) {
         console.error("Erreur sauvegarde inventaire :", error);
-        alert("⚠️ Erreur lors de l'envoi sur Firebase. Vérifiez votre connexion.");
+        alert("⚠️ Erreur lors de l'envoi sur Firebase. Votre saisie reste sauvegardée en mémoire locale.");
     } finally {
         btn.disabled = false;
         btn.textContent = "✅ Valider l'inventaire";
