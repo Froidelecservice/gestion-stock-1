@@ -348,6 +348,7 @@
         <button id="btnImport" class="btn" disabled style="display:none;">📥 Importer</button>
         <button id="btnDownloadModel" class="btn" disabled style="display:none;">⬇️ Modèle CSV</button>
         <button id="btnInventaire" class="btn" onclick="ouvrirInventaire()" style="background:#007bff;">📋 Faire un inventaire</button>
+        <button id="btnErreurSaisie" class="btn" onclick="ouvrirModalErreurSaisie()" style="background:#e67e22;">✏️ Erreur de saisie</button>
         <button onclick="supprimerArticlesAZero()" style="background:#dc3545; color:white; border:none; padding:16px 24px; border-radius:6px; font-size:16px; font-weight:bold; cursor:pointer;">🧹 Nettoyer stock à 0</button>
         <button id="btnFullscreen" class="btn">⛶ Plein écran</button>
 <button onclick="quitterApplication()" style="background:#dc3545; color:white; border:none; padding:16px 24px; border-radius:6px; font-size:16px; font-weight:bold; cursor:pointer; display:inline-flex; align-items:center; gap:8px;">🚪 Quitter</button>
@@ -356,6 +357,31 @@
 
     <input type="file" id="fileInput" accept=".csv,.xlsx,.xls" style="display:none;">
     <input type="file" id="jsonBackup" accept=".json" style="display:none;">
+
+    <!-- ZONE DES SAISIES EN ATTENTE DE VALIDATION -->
+    <div id="zoneSaisiesEnCours" style="display:none; background:var(--card); border:2px solid #005A9C; border-radius:8px; padding:15px; margin-bottom:15px; box-shadow:0 3px 8px rgba(0,0,0,0.15);">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+            <h3 style="margin:0; color:#005A9C;">📝 Saisies en cours (non encore validées)</h3>
+            <div style="display:flex; gap:10px;">
+                <button type="button" onclick="validerSaisiesEnCours()" style="background:#28a745; color:white; border:none; padding:10px 18px; border-radius:6px; font-size:16px; font-weight:bold; cursor:pointer;">✅ Valider les saisies</button>
+                <button type="button" onclick="annulerToutesSaisiesEnCours()" style="background:#d9534f; color:white; border:none; padding:10px 14px; border-radius:6px; font-size:15px; cursor:pointer;">🗑️ Tout annuler</button>
+            </div>
+        </div>
+        <div style="width:100%; overflow-x:auto;">
+            <table style="width:100%; min-width:500px; border-collapse:collapse;">
+                <thead>
+                    <tr>
+                        <th>Type</th>
+                        <th>Référence</th>
+                        <th>Dénomination</th>
+                        <th>Quantité saisie</th>
+                        <th>Retirer</th>
+                    </tr>
+                </thead>
+                <tbody id="tbodySaisiesEnCours"></tbody>
+            </table>
+        </div>
+    </div>
 
     <div class="search-bar">
         <label>🔍 Recherche :</label>
@@ -591,27 +617,45 @@
             await chargerStockDepuisFirebase(immatActuelle);
         };
         /* ===================================
-           CHARGEMENT DU STOCK DU VÉHICULE + MISE À JOUR DEPUIS CATALOGUE
+           CHARGEMENT DU STOCK DU VÉHICULE + MISE À JOUR CATALOGUE (1 FOIS / JOUR)
         =================================== */
         async function chargerStockDepuisFirebase(immat) {
-            setStatus("⏳ Chargement et vérification catalogue...", "#ff9800");
-            try {
-                // 1. Chargement simultané du stock du véhicule et du catalogue
-                const qStock = query(collection(db, "stocks"), where("immat", "==", immat));
-                const [snapStock, snapCatalogue] = await Promise.all([
-                    getDocs(qStock),
-                    getDocs(collection(db, "catalogue"))
-                ]);
+            const aujourdhui = new Date().toISOString().slice(0, 10); // Format AAAA-MM-JJ
+            const cleVerifCatalogue = "derniereVerifCatalogue_" + immat;
+            const dejaVerifieAujourdhui = localStorage.getItem(cleVerifCatalogue) === aujourdhui;
 
-                // 2. Indexation rapide du catalogue par référence et code Codial
+            if (dejaVerifieAujourdhui) {
+                setStatus("⏳ Chargement du stock...", "#ff9800");
+            } else {
+                setStatus("⏳ Chargement et vérification quotidienne du catalogue...", "#ff9800");
+            }
+
+            try {
+                const qStock = query(collection(db, "stocks"), where("immat", "==", immat));
+                let snapStock;
+                let snapCatalogue = null;
+
+                // 1. On ne lit la collection "catalogue" que si la vérification n'a pas encore été faite aujourd'hui
+                if (dejaVerifieAujourdhui) {
+                    snapStock = await getDocs(qStock);
+                } else {
+                    [snapStock, snapCatalogue] = await Promise.all([
+                        getDocs(qStock),
+                        getDocs(collection(db, "catalogue"))
+                    ]);
+                }
+
+                // 2. Indexation du catalogue uniquement si chargé
                 const mapCatalogue = new Map();
-                snapCatalogue.forEach(docCat => {
-                    const c = docCat.data();
-                    const ref = (c.reference || "").trim().toUpperCase();
-                    const codial = (c.refCodial || c.codial || "").trim().toUpperCase();
-                    if (ref) mapCatalogue.set("REF_" + ref, c);
-                    if (codial) mapCatalogue.set("COD_" + codial, c);
-                });
+                if (snapCatalogue) {
+                    snapCatalogue.forEach(docCat => {
+                        const c = docCat.data();
+                        const ref = (c.reference || "").trim().toUpperCase();
+                        const codial = (c.refCodial || c.codial || "").trim().toUpperCase();
+                        if (ref) mapCatalogue.set("REF_" + ref, c);
+                        if (codial) mapCatalogue.set("COD_" + codial, c);
+                    });
+                }
 
                 const liste = [];
                 const batchMaj = writeBatch(db);
@@ -637,47 +681,47 @@
                     let reference = (d.reference || "").trim().toUpperCase();
                     let denomination = d.denomination || d.intitule || "";
 
-                    // 3. Recherche de l'article dans le catalogue pour synchroniser les libellés
-                    const artCat = mapCatalogue.get("REF_" + reference) || 
-                                   (refCodial ? mapCatalogue.get("COD_" + refCodial.trim().toUpperCase()) : null);
+                    // 3. Synchronisation des libellés uniquement lors de la vérification quotidienne
+                    if (snapCatalogue) {
+                        const artCat = mapCatalogue.get("REF_" + reference) || 
+                                       (refCodial ? mapCatalogue.get("COD_" + refCodial.trim().toUpperCase()) : null);
 
-                    if (artCat) {
-                        const catCodial = artCat.refCodial || artCat.codial || refCodial;
-                        const catFournisseur = artCat.fournisseur || fournisseur;
-                        const catMachine = artCat.machine || machine;
-                        const catMarque = artCat.marque || marque;
-                        const catMateriel = artCat.materiel || materiel;
-                        const catDenom = artCat.intitule || artCat.denomination || denomination;
+                        if (artCat) {
+                            const catCodial = artCat.refCodial || artCat.codial || refCodial;
+                            const catFournisseur = artCat.fournisseur || fournisseur;
+                            const catMachine = artCat.machine || machine;
+                            const catMarque = artCat.marque || marque;
+                            const catMateriel = artCat.materiel || materiel;
+                            const catDenom = artCat.intitule || artCat.denomination || denomination;
 
-                        // Vérifie si au moins un intitulé a été modifié par le chef de bureau
-                        if (
-                            catCodial !== refCodial ||
-                            catFournisseur !== fournisseur ||
-                            catMachine !== machine ||
-                            catMarque !== marque ||
-                            catMateriel !== materiel ||
-                            catDenom !== denomination
-                        ) {
-                            refCodial = catCodial;
-                            fournisseur = catFournisseur;
-                            machine = catMachine;
-                            marque = catMarque;
-                            materiel = catMateriel;
-                            denomination = catDenom;
+                            if (
+                                catCodial !== refCodial ||
+                                catFournisseur !== fournisseur ||
+                                catMachine !== machine ||
+                                catMarque !== marque ||
+                                catMateriel !== materiel ||
+                                catDenom !== denomination
+                            ) {
+                                refCodial = catCodial;
+                                fournisseur = catFournisseur;
+                                machine = catMachine;
+                                marque = catMarque;
+                                materiel = catMateriel;
+                                denomination = catDenom;
 
-                            // Prépare la mise à jour dans Firebase
-                            batchMaj.update(doc(db, "stocks", docSnap.id), {
-                                codial: refCodial,
-                                refCodial: refCodial,
-                                fournisseur: fournisseur,
-                                machine: machine,
-                                marque: marque,
-                                materiel: materiel,
-                                denomination: denomination,
-                                intitule: denomination,
-                                derniereMaj: new Date().toISOString()
-                            });
-                            nbArticlesMisAJour++;
+                                batchMaj.update(doc(db, "stocks", docSnap.id), {
+                                    codial: refCodial,
+                                    refCodial: refCodial,
+                                    fournisseur: fournisseur,
+                                    machine: machine,
+                                    marque: marque,
+                                    materiel: materiel,
+                                    denomination: denomination,
+                                    intitule: denomination,
+                                    derniereMaj: new Date().toISOString()
+                                });
+                                nbArticlesMisAJour++;
+                            }
                         }
                     }
 
@@ -698,9 +742,12 @@
                     }));
                 });
 
-                // 4. Enregistre les modifications dans Firebase s'il y en a eu
-                if (nbArticlesMisAJour > 0) {
-                    await batchMaj.commit();
+                // 4. Enregistre les modifications dans Firebase et mémorise la date de vérification
+                if (snapCatalogue) {
+                    if (nbArticlesMisAJour > 0) {
+                        await batchMaj.commit();
+                    }
+                    localStorage.setItem(cleVerifCatalogue, aujourdhui);
                 }
 
                 stock = liste;
@@ -1086,9 +1133,149 @@ inputRefCat.addEventListener("keydown", (e) => {
 
 document.getElementById("btnAnnulerRechercheCatalogue").onclick = fermerModalRechercheCat;
 
+/* ===================================
+   GESTION DES SAISIES EN COURS & HISTORIQUE DU JOUR
+=================================== */
+let saisiesEnCours = [];
+
+function getDateJourStr() {
+    return new Date().toISOString().slice(0, 10); // AAAA-MM-JJ
+}
+
+function getCleHistoriqueJour() {
+    return "historiqueMouvements_" + (immatActuelle || "DEFAUT") + "_" + getDateJourStr();
+}
+
+function nettoyerAnciensHistoriques() {
+    const cleActuelle = getCleHistoriqueJour();
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("historiqueMouvements_" + (immatActuelle || "DEFAUT") + "_") && k !== cleActuelle) {
+            localStorage.removeItem(k);
+        }
+    }
+}
+
+function chargerHistoriqueJour() {
+    nettoyerAnciensHistoriques();
+    return JSON.parse(localStorage.getItem(getCleHistoriqueJour()) || "[]");
+}
+
+function sauvegarderHistoriqueJour(liste) {
+    nettoyerAnciensHistoriques();
+    localStorage.setItem(getCleHistoriqueJour(), JSON.stringify(liste));
+}
+
+function afficherSaisiesEnCours() {
+    const zone = document.getElementById("zoneSaisiesEnCours");
+    const tbody = document.getElementById("tbodySaisiesEnCours");
+
+    if (saisiesEnCours.length === 0) {
+        zone.style.display = "none";
+        tbody.innerHTML = "";
+        return;
+    }
+
+    zone.style.display = "block";
+    tbody.innerHTML = "";
+
+    saisiesEnCours.forEach((s, idx) => {
+        const tr = document.createElement("tr");
+        const badgeType = s.type === "entree"
+            ? '<span style="background:#4caf50; color:white; padding:4px 8px; border-radius:4px; font-weight:bold;">ENTRÉE +</span>'
+            : '<span style="background:#f44336; color:white; padding:4px 8px; border-radius:4px; font-weight:bold;">SORTIE -</span>';
+
+        tr.innerHTML = `
+            <td>${badgeType}</td>
+            <td><strong>${s.reference}</strong></td>
+            <td>${s.denomination}</td>
+            <td style="font-size:18px; font-weight:bold;">${s.quantite}</td>
+            <td><button type="button" onclick="retirerSaisieEnCours(${idx})" style="background:#d9534f; color:white; border:none; padding:6px 12px; border-radius:4px; cursor:pointer;">✖</button></td>
+        `;
+        tbody.appendChild(tr);
+    });
+}
+
+window.retirerSaisieEnCours = function(idx) {
+    saisiesEnCours.splice(idx, 1);
+    afficherSaisiesEnCours();
+};
+
+window.annulerToutesSaisiesEnCours = function() {
+    if (confirm("Annuler toutes les saisies non validées ?")) {
+        saisiesEnCours = [];
+        afficherSaisiesEnCours();
+    }
+};
+
+function ajouterAuPanierSaisie(indexStock, type, quantite) {
+    const item = stock[indexStock];
+    if (!item || quantite <= 0) return;
+
+    // Si le même article et le même type sont déjà dans la liste en attente, on cumule
+    const existant = saisiesEnCours.find(s => s.reference === item.reference && s.type === type);
+    if (existant) {
+        existant.quantite += quantite;
+    } else {
+        saisiesEnCours.push({
+            indexStock: indexStock,
+            reference: item.reference,
+            denomination: item.denomination,
+            type: type,
+            quantite: quantite
+        });
+    }
+    afficherSaisiesEnCours();
+    document.getElementById("zoneSaisiesEnCours").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+window.validerSaisiesEnCours = async function() {
+    if (saisiesEnCours.length === 0) return;
+
+    const historique = chargerHistoriqueJour();
+    const heureActuelle = new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+    const articlesModifies = new Set();
+
+    for (const saisie of saisiesEnCours) {
+        const idx = stock.findIndex(a => a.reference === saisie.reference);
+        if (idx === -1) continue;
+
+        if (saisie.type === "entree") {
+            stock[idx].entrees = Number(stock[idx].entrees || 0) + saisie.quantite;
+            if (stockFin(stock[idx]) >= stock[idx].minimum) {
+                stock[idx].qteCommande = 0;
+            }
+        } else {
+            stock[idx].sorties = Number(stock[idx].sorties || 0) + saisie.quantite;
+        }
+
+        historique.push({
+            id: Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+            heure: heureActuelle,
+            reference: saisie.reference,
+            denomination: saisie.denomination,
+            type: saisie.type,
+            quantite: saisie.quantite
+        });
+
+        articlesModifies.add(stock[idx]);
+    }
+
+    sauvegarderHistoriqueJour(historique);
+    saisiesEnCours = [];
+    afficherSaisiesEnCours();
+    afficher();
+
+    for (const art of articlesModifies) {
+        await syncArticleFirebase(art);
+    }
+    setStatus("✅ Saisies validées et enregistrées", "#28a745");
+};
+
 document.getElementById("btnSave").onclick = async () => {
     const ref = formStock.reference.value.trim().toUpperCase();
     const denom = formStock.denomination.value.trim();
+    const qteEntree = Number(formStock.entrees.value) || 0;
 
     if (!ref || !denom) {
         alert("Erreur : article invalide.");
@@ -1105,43 +1292,40 @@ document.getElementById("btnSave").onclick = async () => {
         reference: ref,
         denomination: denom,
         debut: 0,
-        entrees: Number(formStock.entrees.value) || 0,
+        entrees: 0,
         sorties: 0,
         minimum: Number(formStock.minimum.value) || 0,
         qteCommande: 0
     });
 
     stock.push(articleData);
+    const nouvelIndex = stock.length - 1;
 
     resetForm();
     afficher();
     await syncArticleFirebase(articleData);
+
+    if (qteEntree > 0) {
+        ajouterAuPanierSaisie(nouvelIndex, "entree", qteEntree);
+    }
 };
 
+/* ===================================
+   ACTIONS LIGNES (ENTRÉE, SORTIE)
+=================================== */
+window.ajouterEntree = function(index) {
+    const q = Number(prompt(`Quantité ENTRÉE pour "${stock[index].denomination}" :`));
+    if (q > 0) {
+        ajouterAuPanierSaisie(index, "entree", q);
+    }
+};
 
-        /* ===================================
-           ACTIONS LIGNES (ENTRÉE, SORTIE, MODIF, SUPPR)
-        =================================== */
-        window.ajouterEntree = async function(index) {
-            const q = Number(prompt("Quantité entrée :"));
-            if (q > 0) {
-                stock[index].entrees = Number(stock[index].entrees || 0) + q;
-                if (stockFin(stock[index]) >= stock[index].minimum) {
-                    stock[index].qteCommande = 0;
-                }
-                afficher();
-                await syncArticleFirebase(stock[index]);
-            }
-        };
-
-        window.ajouterSortie = async function(index) {
-            const q = Number(prompt("Quantité sortie :"));
-            if (q > 0) {
-                stock[index].sorties = Number(stock[index].sorties || 0) + q;
-                afficher();
-                await syncArticleFirebase(stock[index]);
-            }
-        };
+window.ajouterSortie = function(index) {
+    const q = Number(prompt(`Quantité SORTIE pour "${stock[index].denomination}" :`));
+    if (q > 0) {
+        ajouterAuPanierSaisie(index, "sortie", q);
+    }
+};
 
         window.modifierArticle = function(index) {
             if (index < 0 || index >= stock.length) {
@@ -2010,7 +2194,6 @@ window.rechercherArticleInventaire = rechercherArticleInventaire;
 window.ajouterLigneInventaire = ajouterLigneInventaire;
 window.supprimerLigneInventaire = supprimerLigneInventaire;
 window.validerEtSauvegarderInventaire = validerEtSauvegarderInventaire;
-
 function imprimerResultatInventaireTech() {
     const contenu = document.getElementById("contenuResultatTechnicien").innerHTML;
     const immat = immatActuelle || "Non renseigné";
@@ -2038,8 +2221,126 @@ function imprimerResultatInventaireTech() {
 }
 
 window.imprimerResultatInventaireTech = imprimerResultatInventaireTech;
+
 window.imprimerResultatInventaireTech = imprimerResultatInventaireTech;
 
+let typeErreurActif = "entree";
+
+function ouvrirModalErreurSaisie() {
+    typeErreurActif = "entree";
+    filtrerErreurSaisie("entree");
+    document.getElementById("modalErreurSaisie").style.display = "block";
+}
+
+function fermerModalErreurSaisie() {
+    document.getElementById("modalErreurSaisie").style.display = "none";
+}
+
+function filtrerErreurSaisie(type) {
+    typeErreurActif = type;
+    const btnE = document.getElementById("btnFiltreErreurEntree");
+    const btnS = document.getElementById("btnFiltreErreurSortie");
+
+    if (type === "entree") {
+        btnE.style.background = "#4caf50"; btnE.style.color = "white";
+        btnS.style.background = "#ccc"; btnS.style.color = "#333";
+    } else {
+        btnS.style.background = "#f44336"; btnS.style.color = "white";
+        btnE.style.background = "#ccc"; btnE.style.color = "#333";
+    }
+
+    const historique = chargerHistoriqueJour().filter(m => m.type === type);
+    const conteneur = document.getElementById("contenuErreurSaisie");
+
+    if (historique.length === 0) {
+        conteneur.innerHTML = `<p style="text-align:center; padding:20px; font-weight:bold;">Aucune ${type === "entree" ? "entrée" : "sortie"} validée aujourd'hui.</p>`;
+        return;
+    }
+
+    let html = `
+        <table style="width:100%; min-width:500px; border-collapse:collapse;">
+            <thead>
+                <tr>
+                    <th>Heure</th>
+                    <th>Référence</th>
+                    <th>Dénomination</th>
+                    <th>Qté validée</th>
+                    <th>Modifier</th>
+                </tr>
+            </thead>
+            <tbody>
+    `;
+
+    historique.forEach(m => {
+        html += `
+            <tr>
+                <td>${m.heure}</td>
+                <td><strong>${m.reference}</strong></td>
+                <td>${m.denomination}</td>
+                <td style="font-weight:bold; font-size:16px;">${m.quantite}</td>
+                <td>
+                    <button type="button" onclick="corrigerMouvementJour('${m.id}')" style="background:#005A9C; color:white; border:none; padding:6px 12px; border-radius:4px; cursor:pointer; font-weight:bold;">✏️ Modifier qté</button>
+                </td>
+            </tr>
+        `;
+    });
+
+    html += "</tbody></table>";
+    conteneur.innerHTML = html;
+}
+
+async function corrigerMouvementJour(idMouvement) {
+    const historique = chargerHistoriqueJour();
+    const idxMouv = historique.findIndex(m => m.id === idMouvement);
+    if (idxMouv === -1) return;
+
+    const mouv = historique[idxMouv];
+    const libelleType = mouv.type === "entree" ? "ENTRÉE" : "SORTIE";
+    const saisie = prompt(
+        `Correction ${libelleType} pour "${mouv.denomination}" (${mouv.reference})\n` +
+        `Quantité saisie aujourd'hui : ${mouv.quantite}\n\n` +
+        `Saisissez la NOUVELLE quantité (mettez 0 pour annuler cette saisie) :`,
+        mouv.quantite
+    );
+
+    if (saisie === null) return;
+    const nouvelleQte = Number(saisie);
+    if (isNaN(nouvelleQte) || nouvelleQte < 0) {
+        alert("Quantité invalide.");
+        return;
+    }
+
+    const difference = nouvelleQte - mouv.quantite;
+    if (difference === 0) return;
+
+    const idxStock = stock.findIndex(a => a.reference === mouv.reference);
+    if (idxStock === -1) {
+        alert("Article introuvable dans le stock actuel.");
+        return;
+    }
+
+    if (mouv.type === "entree") {
+        stock[idxStock].entrees = Math.max(0, Number(stock[idxStock].entrees || 0) + difference);
+    } else {
+        stock[idxStock].sorties = Math.max(0, Number(stock[idxStock].sorties || 0) + difference);
+    }
+
+    if (nouvelleQte === 0) {
+        historique.splice(idxMouv, 1);
+    } else {
+        historique[idxMouv].quantite = nouvelleQte;
+    }
+
+    sauvegarderHistoriqueJour(historique);
+    filtrerErreurSaisie(typeErreurActif);
+    afficher();
+    await syncArticleFirebase(stock[idxStock]);
+}
+
+window.ouvrirModalErreurSaisie = ouvrirModalErreurSaisie;
+window.fermerModalErreurSaisie = fermerModalErreurSaisie;
+window.filtrerErreurSaisie = filtrerErreurSaisie;
+window.corrigerMouvementJour = corrigerMouvementJour;
     window.quitterApplication = function() {
         if (!confirm("Voulez-vous vraiment quitter l'application Gestion des Stocks Technicien ?")) {
             return;
@@ -2137,10 +2438,26 @@ window.imprimerResultatInventaireTech = imprimerResultatInventaireTech;
 
     </div>
 </div>
+<!-- MODALE ERREUR DE SAISIE (MOUVEMENTS DU JOUR) -->
+<div id="modalErreurSaisie" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.7); z-index:100001; overflow-y:auto; padding:20px;">
+    <div style="background:var(--card); color:var(--fg); margin:20px auto; padding:20px; width:95%; max-width:850px; border-radius:10px; border-top:6px solid #e67e22; box-shadow:0 5px 20px rgba(0,0,0,0.3);">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #ccc; padding-bottom:10px; margin-bottom:15px;">
+            <h3 style="margin:0;">✏️ Corriger une erreur de saisie (Aujourd'hui)</h3>
+            <button type="button" onclick="fermerModalErreurSaisie()" style="background:#dc3545; color:white; border:none; padding:6px 12px; border-radius:5px; cursor:pointer; font-weight:bold;">✖ Fermer</button>
+        </div>
+
+        <div style="display:flex; gap:10px; margin-bottom:15px;">
+            <button type="button" id="btnFiltreErreurEntree" onclick="filtrerErreurSaisie('entree')" style="flex:1; padding:10px; font-size:16px; font-weight:bold; border:none; border-radius:6px; cursor:pointer; background:#4caf50; color:white;">📥 Entrées du jour</button>
+            <button type="button" id="btnFiltreErreurSortie" onclick="filtrerErreurSaisie('sortie')" style="flex:1; padding:10px; font-size:16px; font-weight:bold; border:none; border-radius:6px; cursor:pointer; background:#ccc; color:#333;">📤 Sorties du jour</button>
+        </div>
+
+        <div id="contenuErreurSaisie" style="width:100%; overflow-x:auto;"></div>
+    </div>
+</div>
 
     <footer>
         <br>
-        © 2026 Robert AURAY - Gestion de Stock Véhicule FES / FCM - Version 2.2 (Cloud Firebase) - Tous droits réservés
+        © 2026 Robert AURAY - Gestion de Stock Véhicule FES / FCM - Version 5.00 (Cloud Firebase) - Tous droits réservés
     </footer>
 
 </body>
