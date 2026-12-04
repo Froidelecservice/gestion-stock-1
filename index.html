@@ -738,7 +738,8 @@
                         entrees: entrees,
                         sorties: sorties,
                         minimum: Number(d.minimum || 0),
-                        qteCommande: Number(d.qteCommande || 0)
+                        qteCommande: Number(d.qteCommande || 0),
+			commandeImprimee: Boolean(d.commandeImprimee || false)
                     }));
                 });
 
@@ -816,6 +817,7 @@
                 sorties: Number(item.sorties || 0),
                 minimum: Number(item.minimum || 0),
                 qteCommande: Number(item.qteCommande || 0),
+ 		commandeImprimee: Boolean(item.commandeImprimee || false),
                 derniereMaj: new Date().toISOString()
             };
 
@@ -1244,6 +1246,7 @@ window.validerSaisiesEnCours = async function() {
             stock[idx].entrees = Number(stock[idx].entrees || 0) + saisie.quantite;
             if (stockFin(stock[idx]) >= stock[idx].minimum) {
                 stock[idx].qteCommande = 0;
+                stock[idx].commandeImprimee = false;
             }
         } else {
             stock[idx].sorties = Number(stock[idx].sorties || 0) + saisie.quantite;
@@ -1666,9 +1669,10 @@ document.getElementById("btnExportExcelPositif").onclick = () => {
            ARTICLES À COMMANDER & PDF
         =================================== */
         document.getElementById("btnOrder").onclick = () => {
-            const articles = stock.filter(a => stockFin(a) < a.minimum);
+            // Exclut les articles qui ont déjà une commande en cours (qteCommande > 0)
+            const articles = stock.filter(a => stockFin(a) < a.minimum && Number(a.qteCommande || 0) === 0);
             if (articles.length === 0) {
-                alert("Aucun article à commander.");
+                alert("Aucun nouvel article à commander (les articles déjà commandés en vert sont masqués).");
                 return;
             }
 
@@ -1695,7 +1699,7 @@ document.getElementById("btnExportExcelPositif").onclick = () => {
 
             articles.forEach((a, index) => {
                 const stockActuel = stockFin(a);
-                const qteProposee = a.qteCommande || Math.max(a.minimum - stockActuel, 0);
+                const qteProposee = Math.max(a.minimum - stockActuel, 0);
                 const tr = document.createElement("tr");
 
                 [a.reference, a.denomination, stockActuel, a.minimum].forEach(val => {
@@ -1720,24 +1724,38 @@ document.getElementById("btnExportExcelPositif").onclick = () => {
             popup.appendChild(table);
             popup.appendChild(document.createElement("br"));
 
+            const zoneBoutons = document.createElement("div");
+            zoneBoutons.style.cssText = "display:flex; gap:12px; flex-wrap:wrap; margin-top:15px;";
+
             const btnValider = document.createElement("button");
             btnValider.textContent = "💾 Valider et Fermer";
-            btnValider.style.cssText = "background:#28a745; color:white; font-weight:bold; padding:12px 25px; border:none; border-radius:8px; cursor:pointer;";
+            btnValider.style.cssText = "background:#28a745; color:white; font-weight:bold; padding:12px 25px; border:none; border-radius:8px; cursor:pointer; font-size:16px;";
             btnValider.onclick = fermerCommandePopup;
-            popup.appendChild(btnValider);
+            zoneBoutons.appendChild(btnValider);
 
+            const btnAnnuler = document.createElement("button");
+            btnAnnuler.textContent = "❌ Fermer sans valider";
+            btnAnnuler.style.cssText = "background:#777; color:white; font-weight:bold; padding:12px 20px; border:none; border-radius:8px; cursor:pointer; font-size:16px;";
+            btnAnnuler.onclick = () => {
+                document.getElementById("commandePopup")?.remove();
+            };
+            zoneBoutons.appendChild(btnAnnuler);
+
+            popup.appendChild(zoneBoutons);
             document.body.appendChild(popup);
+
         };
 
         window.fermerCommandePopup = async function() {
-            const articles = stock.filter(a => stockFin(a) < a.minimum);
+            const articles = stock.filter(a => stockFin(a) < a.minimum && Number(a.qteCommande || 0) === 0);
             for (let index = 0; index < articles.length; index++) {
                 const a = articles[index];
                 const champ = document.getElementById("qteCommande" + index);
                 if (champ) {
                     const nouvelleQte = Number(champ.value) || 0;
-                    if (a.qteCommande !== nouvelleQte) {
+                    if (nouvelleQte > 0) {
                         a.qteCommande = nouvelleQte;
+                        a.commandeImprimee = false; // Prêt à être imprimé sur le prochain PDF
                         await syncArticleFirebase(a);
                     }
                 }
@@ -1763,10 +1781,12 @@ document.getElementById("btnExportExcelPositif").onclick = () => {
             await chargerPDF();
             const { jsPDF } = window.jspdf;
             const pdf = new jsPDF();
-            const articles = stock.filter(a => stockFin(a) < a.minimum);
+
+            // Uniquement les articles commandés qui n'ont pas encore été imprimés en PDF
+            const articles = stock.filter(a => Number(a.qteCommande || 0) > 0 && !a.commandeImprimee);
 
             if (articles.length === 0) {
-                alert("Aucun article à commander.");
+                alert("Aucune nouvelle commande à imprimer en PDF. Validez d'abord vos quantités dans « 📦 À commander ».");
                 return;
             }
 
@@ -1774,7 +1794,7 @@ document.getElementById("btnExportExcelPositif").onclick = () => {
             pdf.text("Articles à commander - " + (immatActuelle || "FES / FCM"), 20, 20);
             let y = 40;
 
-            articles.forEach(a => {
+            for (const a of articles) {
                 if (y > 260) {
                     pdf.addPage();
                     y = 20;
@@ -1786,7 +1806,11 @@ document.getElementById("btnExportExcelPositif").onclick = () => {
                 y += 8;
                 pdf.text("Stock : " + stockFin(a) + " / Mini : " + a.minimum + " | Commande : " + (a.qteCommande || 0), 20, y);
                 y += 14;
-            });
+
+                // Marque l'article comme déjà imprimé pour éviter toute réimpression
+                a.commandeImprimee = true;
+                await syncArticleFirebase(a);
+            }
 
             pdf.save("commande_" + (immatActuelle || "fes_fcm") + ".pdf");
         };
